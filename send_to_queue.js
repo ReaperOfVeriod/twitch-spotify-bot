@@ -58,6 +58,16 @@ const parseSongQuery = (input) => {
 
 	return { track: trimmed, artist: null }
 }
+const stripFeaturedArtist = (track) => {
+	return track
+		.replace(/\s*\((?:ft\.?|feat\.?|featuring)\s+[^)]+\)/gi, '')
+		.replace(/\s+(?:ft\.?|feat\.?|featuring)\s+.+$/i, '')
+		.trim()
+}
+const normalizeTrackParts = (parts) => ({
+	track: stripFeaturedArtist(parts.track),
+	artist: parts.artist,
+})
 const buildSearchQuery = ({ track, artist }) => {
 	if(artist) return `track:${track} artist:${artist}`
 	return track
@@ -93,18 +103,33 @@ const searchTrackByParts = async (token, parts) => {
 	return data?.tracks?.items?.[0] ?? null
 }
 const searchTrack = async (token, input) => {
-	return searchTrackByParts(token, parseSongQuery(input))
+	return searchTrackByParts(token, normalizeTrackParts(parseSongQuery(input)))
 }
 const searchTrackWithArtistFallback = async (token, parts) => {
-	let track = await searchTrackByParts(token, parts)
-	if(track || !parts.artist) return track
+	const normalized = normalizeTrackParts(parts)
+
+	let track = await searchTrackByParts(token, normalized)
+	if(track) return track
+
+	if(!parts.artist) return null
 
 	if(DEBUG) console.log('RETRYING WITH SWAPPED ARTIST/TRACK...', {
-		track: parts.artist,
-		artist: parts.track,
+		track: normalized.artist,
+		artist: normalized.track,
 	})
 
-	return searchTrackByParts(token, { track: parts.artist, artist: parts.track })
+	track = await searchTrackByParts(token, { track: normalized.artist, artist: normalized.track })
+	if(track) return track
+
+	if(DEBUG) console.log('RETRYING TRACK-ONLY...', { track: normalized.track })
+
+	track = await searchTrackByParts(token, { track: normalized.track, artist: null })
+	if(track) return track
+
+	const freeText = [normalized.track, normalized.artist].filter(Boolean).join(' ')
+	if(DEBUG) console.log('RETRYING FREE-TEXT SEARCH...', { query: freeText })
+
+	return searchTrackByParts(token, { track: freeText, artist: null })
 }
 const isYouTubeUrl = (input) => {
 	const normalized = normalizeInput(input)
@@ -177,6 +202,7 @@ const resolveTrackId = async (token, input) => {
 			console.log('YOUTUBE TITLE:', title)
 			console.log('CLEANED TITLE:', cleanYouTubeTitle(title))
 			console.log('SEARCH PARTS:', parts)
+			console.log('NORMALIZED PARTS:', normalizeTrackParts(parts))
 		}
 
 		const track = await searchTrackWithArtistFallback(token, parts)

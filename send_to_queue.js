@@ -40,6 +40,60 @@ If no input is passed, the URL environment variable is used (Streamer.bot).`)
 const URL = cli.input
 const DEBUG = cli.debug
 
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+const spotifyFetch = async (url, options = {}) => {
+	const headers = {
+		Accept: 'application/json',
+		'User-Agent': 'twitch-spotify-bot',
+		...options.headers,
+	}
+	const retries = options.method === 'GET' ? 3 : 1
+
+	let lastMessage = 'Spotify request failed'
+	for(let attempt = 1; attempt <= retries; attempt++) {
+		let res
+		let text = ''
+		try {
+			res = await fetch(url, { ...options, headers })
+			text = await res.text()
+		} catch(err) {
+			lastMessage = err.message
+			if(attempt < retries) {
+				await sleep(400 * attempt)
+				continue
+			}
+			throw new Error(lastMessage)
+		}
+
+		const trimmed = text.trim()
+		let data = null
+		if(trimmed) {
+			try {
+				data = JSON.parse(trimmed)
+			} catch {
+				lastMessage = `Spotify returned a non-JSON response (${res.status}): ${trimmed.slice(0, 160)}`
+				if(attempt < retries) {
+					if(DEBUG) console.log(`RETRYING SPOTIFY REQUEST (${attempt}/${retries})...`, lastMessage)
+					await sleep(400 * attempt)
+					continue
+				}
+				return { res, data: null, text: trimmed }
+			}
+		}
+
+		if((res.status === 429 || res.status >= 500) && attempt < retries) {
+			lastMessage = data?.error?.message || `Spotify returned ${res.status}`
+			if(DEBUG) console.log(`RETRYING SPOTIFY REQUEST (${attempt}/${retries})...`, lastMessage)
+			await sleep(400 * attempt)
+			continue
+		}
+
+		return { res, data, text: trimmed }
+	}
+
+	throw new Error(lastMessage)
+}
+
 // all of the things
 const normalizeInput = (input) => {
 	let normalized = input.trim()
@@ -95,8 +149,13 @@ const searchTrackByParts = async (token, parts) => {
 
 	if(DEBUG) console.log('SEARCHING TRACK...', { url, query })
 
-	const res = await fetch(url, options)
-	const data = await res.json()
+	const { res, data, text } = await spotifyFetch(url, options)
+
+	if(!data || data.error) {
+		throw new Error(data?.error?.message || (text
+			? `Spotify search failed (${res.status}): ${text.slice(0, 160)}`
+			: `Spotify search failed (${res.status})`))
+	}
 
 	if(DEBUG) console.log('SEARCH RESULT', { data })
 
@@ -226,12 +285,20 @@ const refreshToken = async () => {
 		body: `grant_type=refresh_token&refresh_token=${config.refresh_token}&client_id=${config.id}`,
 	}
 
-	if(DEBUG) console.log('REFRESH TOKEN...', {url,options})
+	if(DEBUG) console.log('REFRESH TOKEN...', { url })
 
-	const res = await fetch(url, options)
-	const data = await res.json()
+	const { res, data, text } = await spotifyFetch(url, options)
 
-	if(DEBUG) console.log('TOKEN REFRESHED', {data})
+	if(DEBUG) console.log('TOKEN REFRESHED', {
+		token_type: data?.token_type,
+		expires_in: data?.expires_in,
+		scope: data?.scope,
+		error: data?.error,
+	})
+
+	if(!data?.access_token) {
+		throw new Error(data?.error_description || data?.error?.message || text || `Spotify token refresh failed (${res.status})`)
+	}
 
 	return data
 }
@@ -243,12 +310,17 @@ const getDeviceId = async (token) => {
 		headers: { 'Authorization': `Bearer ${token}` },
 	}
 
-	if(DEBUG) console.log('GETTING DEVICE...', {url,options})
+	if(DEBUG) console.log('GETTING DEVICE...', { url })
 
-	const res = await fetch(url, options)
-	const data = await res.json()
+	const { res, data, text } = await spotifyFetch(url, options)
 
-	if(DEBUG) console.log('GOT DEVICE', {data})
+	if(DEBUG) console.log('GOT DEVICE', { data })
+
+	if(!data || data.error) {
+		throw new Error(data?.error?.message || (text
+			? `Could not read Spotify devices (${res.status}): ${text.slice(0, 160)}`
+			: `Could not read Spotify devices (${res.status})`))
+	}
 
 	const activeDevice = data?.devices?.find(e => e.is_active)
 	const deviceId = activeDevice?.id
@@ -264,16 +336,20 @@ const addSongToQueue = async (token, deviceId, trackId='6oRVdEIoIzZCbay6vDDSwf')
 		headers: { 'Authorization': `Bearer ${token}` },
 	}
 
-	if(DEBUG) console.log('ADDING TO QUEUE...', {url,options})
+	if(DEBUG) console.log('ADDING TO QUEUE...', { url })
 
-	const res = await fetch(url, options)
-	const data = await res.text()
+	const { res, data, text } = await spotifyFetch(url, options)
 
-	if(DEBUG) console.log('ADDING SONG', res)
+	if(DEBUG) console.log('ADDING SONG', { status: res.status, error: data?.error })
+	if(!res.ok) {
+		console.log(data?.error?.message || text || `failed to add song (${res.status})`)
+		return
+	}
 
-	options.method = 'GET'
-	const res2 = await fetch(`https://api.spotify.com/v1/tracks/${trackId}`, options)
-	const data2 = await res2.json()
+	const { data: data2 } = await spotifyFetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
+		method: 'GET',
+		headers: { Authorization: `Bearer ${token}` },
+	})
 
 	console.log('Song Added')
 	console.log(data2.name) // %output1%
@@ -308,4 +384,7 @@ const run = async () => {
 	await addSongToQueue(token, deviceId, trackId)
 }
 
-run()
+run().catch(err => {
+	console.error(err.message || err)
+	process.exitCode = 1
+})
